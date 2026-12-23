@@ -8,7 +8,6 @@ from PIL import Image, ImageTk
 
 import overframe
 
-LOCAL_PICK = "本地图片（选择文件）..."
 IMG_TYPES = [("图片", "*.png *.webp *.jpg *.jpeg *.bmp"), ("所有文件", "*.*")]
 
 
@@ -21,16 +20,20 @@ class OverframeDialog(tk.Toplevel):
         self.card_id = str(int(card_id))
         self.card_name = card_name or self.card_id
         self.title(f"超框卡图制作 - {self.card_id} {self.card_name}")
-        self.geometry("1040x780")
-        self.minsize(940, 700)
+        # 跟着（逻辑）屏幕走，但不能超出屏幕，否则右侧预览会被裁掉一截
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(1280, max(940, sw - 40))
+        h = min(980, max(640, sh - 70))
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(940, w), min(640, h))
         self.transient(parent.winfo_toplevel())
 
         self._alive = True
         self._photo = None
+        self._last_img = None
         self._base_path = None
-        self._markers = 0
-        self._markers_ready = False
         self._preview_job = None
+        self._pv_job = None
         self._last_sig = None
         self._status = {}
 
@@ -43,21 +46,40 @@ class OverframeDialog(tk.Toplevel):
         # 只靠尺寸会把普通卡误判成灵摆），没有记录时才按尺寸判断
         self._saved_layout = int(edit.get("layout") or 0) if edit.get("layout") else 0
         self._pendulum = False
-        # 型号下拉只列游戏 data.unity3d 里的原生卡框，末尾附「本地图片」
+        # 预览用卡框下拉（实际游戏里卡框由底图卡的卡型决定）
         self._game_labels = []
         self._frame_no = int(edit.get("frame", 1))
-        self.frame_file_var = tk.StringVar(
-            value=edit.get("frame_file", "") if Path(edit.get("frame_file", "")).is_file() else "")
         self.frame_var = tk.StringVar()
         self._frame_labels = []
         self._frame_by_label = {}
         self._set_frame_labels([], self._frame_no)
 
-        # 默认空白：不自动铺游戏原图，需要时手动点「用游戏原图」
-        self.art_var = tk.StringVar(value=edit.get("art", "") if Path(edit.get("art", "")).is_file() else overframe.BLANK_ART)
+        # 插图窗背景图：没给就默认用这张卡的游戏原画铺窗（纯白打底会显得
+        # 中间一片白，只有在明确点「纯色」时才用纯色）。想换背景就点「本地图片...」。
+        # 无论如何窗内必须是一张不透明的图，否则底图卡的插图会出现透明洞。
+        _saved_art = edit.get("art") or ""
+        if Path(_saved_art).is_file():
+            _art_default = _saved_art
+        else:
+            _art_default = overframe.ART_AUTO
+        self.art_var = tk.StringVar(value=_art_default)
         self.blank_color_var = tk.StringVar(value=edit.get("blank_color") or "#FFFFFF")
+        # 出框图（抠好的立绘）：只负责「探出插图框线」的那部分
         self.subject_var = tk.StringVar(value=edit.get("subject", "") if Path(edit.get("subject", "")).is_file() else "")
-        self.over_var = tk.StringVar(value=edit.get("over_layer", "") if Path(edit.get("over_layer", "")).is_file() else "")
+        # 单图模式：没单独选出框图时，把窗内的画自己当主体去底出框。
+        # 默认关闭——插画背景复杂时去底会失败、整张图被放大糊满卡面，
+        # 所以超框一律以「出框图」为准，没给就是普通整卡预览。
+        self.auto_subject_var = tk.BooleanVar(
+            value=bool(edit.get("auto_subject", False)))
+        # 底图卡：自动挑一张同卡框的普通卡，只借它的插图窗
+        self.base_card_var = tk.StringVar(value=str(edit.get("base_card") or ""))
+        # 单层写入：不碰底图卡，本卡贴图自带窗内画面，登记成 (卡号, 0)
+        self.single_layer_var = tk.BooleanVar(
+            value=bool(edit.get("single_layer", True)))
+        self.base_card_text = tk.StringVar(value="自动选择中...")
+        # 官方结构 = 叠图自带完整卡面（名称栏 + 卡框 + 效果框），插图窗挖洞。
+        # 这是解包官方超框贴图实测出来的结构，必须开；变量保留仅为兼容旧工程。
+        self.keep_frame_var = tk.BooleanVar(value=True)
         # 边框：每次打开窗口重新扫描（运行中新放进 tools/border 的图也能出现）
         legacy_border = edit.get("border_file")
         if legacy_border:
@@ -71,12 +93,10 @@ class OverframeDialog(tk.Toplevel):
         self.scale_var = tk.DoubleVar(value=float(edit.get("scale", 1.0)) * 100)
         self.dx_var = tk.DoubleVar(value=int(edit.get("dx", 0)))
         self.dy_var = tk.DoubleVar(value=int(edit.get("dy", 0)))
-        self.lore_var = tk.DoubleVar(value=float(edit.get("lore_alpha", 1.0)) * 100)
         self.status_var = tk.StringVar(value="正在读取游戏卡图...")
         self.art_text = tk.StringVar()
         self.subject_text = tk.StringVar()
-        self.over_text = tk.StringVar()
-        self.frame_file_text = tk.StringVar()
+        self.direct_text = tk.StringVar()
         self.preview_info = tk.StringVar()
         self._update_file_texts()
 
@@ -143,83 +163,91 @@ class OverframeDialog(tk.Toplevel):
         ttk.Label(left, textvariable=self.status_var, foreground="#555",
                   wraplength=360).pack(anchor=tk.W, pady=(2, 8))
 
-        # ① 插图层
-        g = ttk.LabelFrame(left, text="① 插图层（画在插图窗里的图）", padding=6)
+        # ① 插图窗背景图 + 出框图（两层结构，跟官方的超框卡一样）
+        g = ttk.LabelFrame(left, text="① 插图窗背景图（只在这一层，不出框）", padding=6)
         g.pack(fill=tk.X, pady=3)
+        ttk.Checkbutton(g, text="单层写入（不用底图卡）",
+                        variable=self.single_layer_var,
+                        command=self._toggle_single_layer).pack(anchor=tk.W)
+        row = ttk.Frame(g)
+        row.pack(fill=tk.X)
+        ttk.Label(row, text="底图卡:").pack(side=tk.LEFT)
+        ttk.Label(row, textvariable=self.base_card_text, foreground="#333",
+                  wraplength=300).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(g, text="窗内背景图:", foreground="#333").pack(anchor=tk.W, pady=(6, 0))
         ttk.Label(g, textvariable=self.art_text, wraplength=360,
                   foreground="#333").pack(anchor=tk.W)
         row = ttk.Frame(g)
         row.pack(fill=tk.X, pady=(4, 0))
         ttk.Button(row, text="本地图片...", command=self._pick_art).pack(side=tk.LEFT)
         ttk.Button(row, text="用游戏原图", command=self._use_game_art).pack(side=tk.LEFT, padx=4)
-        ttk.Button(row, text="空白", command=self._blank_art).pack(side=tk.LEFT)
+        ttk.Button(row, text="纯色", command=self._blank_art).pack(side=tk.LEFT)
         row = ttk.Frame(g)
         row.pack(fill=tk.X, pady=(4, 0))
-        ttk.Label(row, text="空白时铺底色:").pack(side=tk.LEFT)
+        ttk.Label(row, text="纯色底:").pack(side=tk.LEFT)
         self.swatch = tk.Label(row, text="  ", bg=self.blank_color_var.get(),
                                relief=tk.SUNKEN, width=3)
         self.swatch.pack(side=tk.LEFT, padx=(6, 4))
         ttk.Label(row, textvariable=self.blank_color_var,
                   foreground="#555").pack(side=tk.LEFT)
         ttk.Button(row, text="换颜色...", command=self._pick_blank_color).pack(side=tk.LEFT, padx=6)
+        ttk.Label(g, text="这一层只进插图窗，不会探出框线。整张卡面的卡框、名称栏、"
+                          "效果框都由叠图提供。",
+                  foreground="#777", wraplength=340).pack(anchor=tk.W, pady=(4, 0))
+        ttk.Label(g, textvariable=self.direct_text, foreground="#0a6a3a",
+                  wraplength=340).pack(anchor=tk.W, pady=(2, 0))
+        self._frame_cb = None
 
-        # 主体抠图（插图附加）
-        g = ttk.LabelFrame(left, text="插图附加：主体抠图（可选）", padding=6)
+        # ② 出框图（主体抠图）
+        g = ttk.LabelFrame(left, text="② 出框图（抠好的立绘，负责探出框线）", padding=6)
         g.pack(fill=tk.X, pady=3)
         ttk.Label(g, textvariable=self.subject_text, wraplength=360,
                   foreground="#333").pack(anchor=tk.W)
+        ttk.Checkbutton(g, text="没选出框图时，自动拿卡图抠主体出框（单图模式）",
+                        variable=self.auto_subject_var,
+                        command=self._toggle_auto_subject).pack(anchor=tk.W, pady=(4, 0))
         row = ttk.Frame(g)
         row.pack(fill=tk.X, pady=(4, 0))
         ttk.Button(row, text="本地图片...", command=self._pick_subject).pack(side=tk.LEFT)
         ttk.Button(row, text="清除", command=self._clear_subject).pack(side=tk.LEFT, padx=4)
+        sl = ttk.Frame(g)
+        sl.pack(fill=tk.X, pady=(4, 0))
+        self._slider(sl, 1, "缩放", self.scale_var, 30, 400, "%")
+        self._slider(sl, 2, "水平偏移", self.dx_var, -400, 400, " px")
+        self._slider(sl, 3, "垂直偏移", self.dy_var, -400, 400, " px")
+        sl.columnconfigure(1, weight=1)
+        ttk.Label(g, text="背景可以不给（默认纯色空白），出框图必须单独选一张",
+                  foreground="#777", wraplength=340).pack(anchor=tk.W, pady=(4, 0))
 
-        # ② 卡框层（只有型号与边框两个下拉；非官方素材都走「本地图片」项）
-        g = ttk.LabelFrame(left, text="② 卡框层（卡片边框与配色）", padding=6)
+        # ③ 边框叠加
+        g = ttk.LabelFrame(left, text="③ 边框叠加", padding=6)
         g.pack(fill=tk.X, pady=3)
-        ttk.Label(g, text="型号（卡型卡框）:").grid(row=0, column=0, sticky=tk.W)
-        cb = ttk.Combobox(g, textvariable=self.frame_var, state="readonly",
-                          values=self._frame_labels, width=24)
-        cb.grid(row=0, column=1, sticky=tk.EW, padx=(6, 0))
-        cb.bind("<<ComboboxSelected>>", lambda _e: self._on_frame_combo())
-        self._frame_cb = cb
-        ttk.Label(g, textvariable=self.frame_file_text, foreground="#555",
-                  wraplength=340).grid(row=1, column=0, columnspan=2,
-                                       sticky=tk.W, pady=(2, 0))
-        ttk.Label(g, text="边框:").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
+        ttk.Label(g, text="边框:").grid(row=0, column=0, sticky=tk.W)
         cb2 = ttk.Combobox(g, textvariable=self.border_var, state="readonly",
                            values=[lab for lab, _ in self._border_options], width=24)
-        cb2.grid(row=2, column=1, sticky=tk.EW, padx=(6, 0), pady=(6, 0))
+        cb2.grid(row=0, column=1, sticky=tk.EW, padx=(6, 0))
         cb2.bind("<<ComboboxSelected>>", lambda _e: self._schedule_preview())
         self._border_cb = cb2
         g.columnconfigure(1, weight=1)
 
-        # ③ 超框层
-        g = ttk.LabelFrame(left, text="③ 超框层（整卡叠加图，alpha 作遮罩）", padding=6)
+        # ④ 卡框（默认自动跟原卡卡型走，卡表查不到时可手动指定）
+        g = ttk.LabelFrame(left, text="④ 卡框", padding=6)
         g.pack(fill=tk.X, pady=3)
-        ttk.Label(g, textvariable=self.over_text, wraplength=360,
-                  foreground="#333").pack(anchor=tk.W)
-        row = ttk.Frame(g)
-        row.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(row, text="本地图片...", command=self._pick_over).pack(side=tk.LEFT)
-        ttk.Button(row, text="清除", command=self._clear_over).pack(side=tk.LEFT, padx=4)
-
-        # 主体位置与效果框
-        g = ttk.LabelFrame(left, text="位置与效果框", padding=6)
-        g.pack(fill=tk.X, pady=3)
-        self._slider(g, 0, "主体/背景缩放", self.scale_var, 30, 180, "%")
-        self._slider(g, 1, "水平偏移", self.dx_var, -300, 300, " px")
-        self._slider(g, 2, "垂直偏移", self.dy_var, -300, 300, " px")
-        self._slider(g, 3, "效果框透明度", self.lore_var, 0, 100, "%")
-        ttk.Label(g, text="没选主体时，缩放与偏移作用在背景卡图上",
-                  foreground="#777", wraplength=340).grid(
-            row=4, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
-        g.columnconfigure(1, weight=1)
+        self.frame_hint = tk.StringVar()
+        ttk.Label(g, textvariable=self.frame_hint, foreground="#777",
+                  wraplength=360).pack(anchor=tk.W)
+        self._frame_cb = ttk.Combobox(g, textvariable=self.frame_var,
+                                      state="readonly",
+                                      values=self._frame_labels, width=24)
+        self._frame_cb.pack(anchor=tk.W, pady=(4, 0))
+        self._frame_cb.bind("<<ComboboxSelected>>", self._on_frame_change)
 
         # 预览
         ttk.Label(right, text="预览（最终写入的就是这张）").pack(anchor=tk.W)
         self.preview = ttk.Label(right, text="正在准备...", anchor=tk.CENTER,
-                                 relief=tk.SUNKEN)
+                                 relief=tk.SUNKEN, background="#2b2b2b")
         self.preview.pack(fill=tk.BOTH, expand=True, pady=6)
+        self.preview.bind("<Configure>", self._on_preview_resize)
         ttk.Label(right, textvariable=self.preview_info, foreground="#555").pack(anchor=tk.W)
         self._bind_wheel(left)
 
@@ -260,50 +288,37 @@ class OverframeDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------ 数据
     def _set_frame_labels(self, labels, n=None):
-        """换一份卡框列表，末尾附「本地图片」项；选了本地卡框时高亮该项。"""
-        self._frame_labels = [lab for lab, _ in labels] + [LOCAL_PICK]
+        """换一份预览卡框列表（只有游戏 data.unity3d 里的原生卡框）。"""
+        self._frame_labels = [lab for lab, _ in labels]
         self._frame_by_label = {lab: num for lab, num in labels}
         want = self._frame_no if n is None else int(n)
-        if self.frame_file_var.get():
-            self.frame_var.set(LOCAL_PICK)
-        else:
-            label = next((lab for lab, num in labels if num == want), None)
-            if label is None and labels:
-                label = labels[0][0]
-                want = labels[0][1]
-            if label is not None:
-                self.frame_var.set(label)
-        if not labels and not self.frame_file_var.get():
-            # 还没读到游戏卡框、也没选本地图：留空，等后台读完再补上
-            self.frame_var.set("")
+        label = next((lab for lab, num in labels if num == want), None)
+        if label is None and labels:
+            label = labels[0][0]
+            want = labels[0][1]
+        self.frame_var.set(label or "")
         self._frame_no = want
         cb = getattr(self, "_frame_cb", None)
         if cb is not None:
             cb.config(values=self._frame_labels)
 
-    def _on_frame_combo(self):
-        """型号下拉：选游戏卡框直接换；选「本地图片」则弹选图（默认 tools）。"""
-        if self.frame_var.get() != LOCAL_PICK:
-            self._frame_no = int(self._frame_by_label.get(self.frame_var.get(), self._frame_no or 1))
-            # 从本地卡框切回游戏型号时清掉本地图，否则渲染仍会优先用本地图
-            self.frame_file_var.set("")
-            self._update_file_texts()
-            self._on_frame_change()
-            return
-        p = filedialog.askopenfilename(
-            parent=self, title="选择卡框图片（建议 704×1024 透明 PNG）",
-            initialdir=str(overframe.TOOLS_DIR), filetypes=IMG_TYPES)
-        if not p:
-            # 取消：回到原来的选择
-            self._set_frame_labels(self._game_labels, self._frame_no)
-            return
-        self.frame_file_var.set(p)
-        self._set_frame_labels(self._game_labels, self._frame_no)
-        self._update_file_texts()
-        self._schedule_preview()
-
     def _frame(self) -> int:
         return int(self._frame_by_label.get(self.frame_var.get(), self._frame_no or 1))
+
+    def _on_frame_change(self, _e=None):
+        """手动改卡框：底图卡要跟着换成同卡框的普通卡，否则中间会是别的框。"""
+        self._frame_no = self._frame()
+        self._pendulum = self._frame_no in overframe.PENDULUM
+        if not self.single_layer_var.get():
+            try:
+                donor = overframe.pick_base_card(self.paths, self.card_id,
+                                                 self._frame_no)
+            except Exception:
+                donor = 0
+            if donor:
+                self.base_card_var.set(str(donor))
+                self.base_card_text.set(f"底图卡 {donor}（同卡框）")
+        self._schedule_preview()
 
     def _layout(self) -> int:
         return (overframe.LAYOUT_PENDULUM if self._pendulum
@@ -320,42 +335,107 @@ class OverframeDialog(tk.Toplevel):
 
     def _update_file_texts(self):
         art = self.art_var.get()
-        if not art or art == overframe.BLANK_ART:
-            self.art_text.set("（空白：插图窗只铺底色，需要时点「用游戏原图」）")
+        if art == overframe.BLANK_ART:
+            self.art_text.set(f"（默认空白：纯色 {self.blank_color_var.get()} 打底）")
+        elif not art or art == overframe.ART_AUTO:
+            self.art_text.set("（自动：用这张卡在游戏里的原画铺满插图窗）")
         else:
             p = Path(art)
-            name = "游戏原图" if self._base_path and p.resolve() == Path(self._base_path).resolve() else p.name
+            name = ("游戏原图" if self._base_path
+                    and p.resolve() == Path(self._base_path).resolve() else p.name)
             self.art_text.set(name)
         sub = self.subject_var.get()
-        self.subject_text.set(Path(sub).name if sub else "（没有主体，只换插图与边框）")
-        over = self.over_var.get()
-        self.over_text.set(Path(over).name if over else "（没有超框层，只输出普通卡面版式）")
-        ff = self.frame_file_var.get()
-        if ff and not Path(ff).is_file():
-            self.frame_file_text.set("（本地卡框文件已丢失，将用游戏内卡框）")
+        if sub:
+            self.subject_text.set(Path(sub).name)
+        elif self.auto_subject_var.get() and art not in ("", overframe.BLANK_ART):
+            self.subject_text.set("（自动：用窗内的画抠主体出框）")
         else:
-            self.frame_file_text.set(f"本地卡框：{Path(ff).name}" if ff else "（用游戏内卡框，外观由型号决定）")
+            self.subject_text.set("（没选出框图，当前预览=普通整卡）")
+        self.direct_text.set(
+            "自动识别：超框整卡 → 按 704×1024 铺满，不放进卡框"
+            if self._art_is_overframe(self.art_var.get())
+            else "自动识别：普通卡图 → 铺进插图窗，外套游戏卡框")
+
+    def _toggle_single_layer(self):
+        if self.single_layer_var.get():
+            self.base_card_text.set("不使用（单层写入）")
+        else:
+            donor = int(self.base_card_var.get() or 0)
+            self.base_card_text.set(
+                f"{donor} {getattr(self, '_donor_name', '')}".strip()
+                if donor else "没找到可用底图卡（需先建立卡图索引）")
+        self._schedule_preview()
+
+    def _base_card(self) -> int:
+        """自动挑好的底图卡号，0=没有可用底图卡。"""
+        raw = (self.base_card_var.get() or "").strip()
+        if not raw.isdigit():
+            return 0
+        cid = int(raw)
+        return 0 if cid == int(self.card_id) else cid
+
+    def _art_is_overframe(self, art) -> bool:
+        """按素材比例区分超框整卡和普通插图。
+
+        游戏里普通卡插图是 1:1（512×512），超框贴图是 1:2（512×1024），
+        整卡形式的超框图是 704:1024。所以纵向明显拉长的一律按超框处理。
+
+        「用游戏原图」也要判：如果这张卡在游戏里已经是超框（贴图本身就是
+        一张完整超框卡），再把它铺进插图窗就会变成「卡框里又塞一张卡」。
+        """
+        try:
+            if art in (overframe.BLANK_ART, "", None):
+                return False
+            if art == overframe.ART_AUTO:
+                # 选了出框图就说明要走「铺窗 + 主体探出框线」的叠加流程，
+                # 这时不能把整卡当素材直出，否则出框图会被整卡盖掉。
+                if self.subject_var.get():
+                    return False
+                # 游戏里的卡不用猜尺寸：登记表和索引 over 标记才是权威
+                return overframe.card_is_over(self.paths, self.card_id)
+            p = Path(art)
+            if '_base' in p.parts:
+                # 工具自己落盘的「游戏原图」：灵摆原画也是 1:2，按尺寸会误判成
+                # 整卡超框素材，结果整张卡不套卡框。只有游戏里本来就是超框才直出。
+                return overframe.card_is_over(self.paths, self.card_id)
+            with Image.open(art) as im:
+                w, h = im.size
+            return h >= w * 1.4
+        except Exception:
+            return False
 
     def _params(self) -> dict:
-        # 选过的本地卡框可能已被删掉/移走：找不到文件就回落到游戏卡框，
-        # 否则 render 会在打开图片时直接抛错，预览和写入都会失败
-        frame_file = self.frame_file_var.get()
-        if frame_file and not Path(frame_file).is_file():
-            frame_file = ""
+        art = self.art_var.get() or overframe.ART_AUTO
+        subject = self.subject_var.get() or None
+        # 单图模式：没单独选出框图时，就把窗内的那张画自己当主体去底出框。
+        # 本地图直接用；用游戏原画时借已缓存的 base_art 临时文件。
+        # 去底后不透明占比过高 = 背景没抠掉，此时不出框（否则整张图糊满卡面）。
+        if subject is None and self.auto_subject_var.get():
+            cand = None
+            if art not in (overframe.ART_AUTO, overframe.BLANK_ART) and Path(art).is_file():
+                cand = art
+            elif (art == overframe.ART_AUTO and self._base_path
+                  and Path(self._base_path).is_file()):
+                cand = self._base_path
+            if cand:
+                try:
+                    if overframe.subject_coverage(cand) <= 0.7:
+                        subject = cand
+                except Exception:
+                    pass
         return {
-            "art": self.art_var.get() or overframe.BLANK_ART,
-            "subject": self.subject_var.get() or None,
-            "over_layer": self.over_var.get() or None,
+            "art": art,
+            "subject": subject,
+            "direct": self._art_is_overframe(art),
             "scale": float(self.scale_var.get()) / 100.0,
             "dx": int(self.dx_var.get()),
             "dy": int(self.dy_var.get()),
-            "lore_alpha": max(0.0, min(1.0, float(self.lore_var.get()) / 100.0)),
             "border": self._border(),
             "frame": self._frame(),
-            "link_markers": self._markers,
-            "frame_source": "file" if frame_file else "game",
-            "frame_file": frame_file or None,
             "blank_color": self.blank_color_var.get(),
+            # 官方结构：叠图自带完整卡面（名称栏+卡框+效果框），插图窗挖洞。
+            # 不做成可选项——关掉会在游戏里露出黑块。
+            "keep_frame": True,
         }
 
     def _load_initial(self):
@@ -365,18 +445,37 @@ class OverframeDialog(tk.Toplevel):
         need_base = not self.art_var.get()
 
         def work_art():
+            # 卡框按这张卡的卡型自动定（灵摆组用 13~19，连接 18，超量 12…）
+            auto_frame = None
+            try:
+                import cardmeta
+                t_self = (cardmeta.load().get(int(card_id)) or {}).get("t")
+                if t_self:
+                    auto_frame = overframe.frame_for_type(t_self)
+            except Exception:
+                auto_frame = None
+            frame_now = frame if auto_frame is None else auto_frame
             base = None
             if need_base:
                 try:
-                    base = str(overframe.base_art(paths, card_id, frame))
+                    base = str(overframe.base_art(paths, card_id, frame_now))
                 except Exception:
                     base = None
-            markers = 0
-            if frame == overframe.LINK_FRAME:
+            # 底图卡：编辑记录里已有就沿用，否则自动挑一张同卡框的普通卡
+            donor = int(self.base_card_var.get() or 0)
+            if not donor:
                 try:
-                    markers = overframe.markers_of_card(paths, card_id)
+                    donor = overframe.pick_base_card(paths, card_id, frame_now)
                 except Exception:
-                    markers = 0
+                    donor = 0
+            donor_name = ""
+            if donor:
+                try:
+                    import cards as _cards
+                    names, _ = _cards.load_game_names()
+                    donor_name = (names.get(str(donor)) or {}).get("cn", "")
+                except Exception:
+                    donor_name = ""
             try:
                 game_labels = overframe.game_frame_options(paths)
             except Exception:
@@ -402,22 +501,37 @@ class OverframeDialog(tk.Toplevel):
                             conn.close()
                         except Exception:
                             pass
-            return base, markers, game_labels, pendulum
+            return base, game_labels, pendulum, auto_frame, donor, donor_name
 
         def done_art(result, err):
             if not self._alive:
                 return
-            base, markers, game_labels, pendulum = result if result else (None, 0, [], False)
+            (base, game_labels, pendulum, auto_frame, donor,
+             donor_name) = result if result else (None, [], False, None, 0, "")
             self._pendulum = pendulum
-            if pendulum and not self._from_edit:
+            # 卡框固定跟原卡图：只要查到了卡型就用自动值，忽略旧编辑记录里的型号
+            if auto_frame is not None:
+                self._frame_no = auto_frame
+                self.frame_hint.set("默认按这张卡的原卡卡型自动选，可手动改。")
+            elif not self._from_edit and pendulum:
                 self._frame_no = overframe.LAYOUT_PENDULUM
+                self.frame_hint.set("默认按灵摆版式自动选，可手动改。")
+            else:
+                # 卡表里没有这张卡：原来静默退回效果怪兽框，陷阱/魔法会被做成错的框
+                self.frame_hint.set("卡表里查不到这张卡的类型，卡框可能不对，请手动选择。")
             if game_labels:
                 self._game_labels = game_labels
                 self._set_frame_labels(game_labels, self._frame_no)
             if base:
                 self._base_path = base
-            self._markers = markers
-            self._markers_ready = frame == overframe.LINK_FRAME
+            if self.single_layer_var.get():
+                self.base_card_text.set("不使用（单层写入）")
+            elif donor:
+                self._donor_name = donor_name
+                self.base_card_var.set(str(donor))
+                self.base_card_text.set(f"{donor} {donor_name}".strip())
+            else:
+                self.base_card_text.set("没找到可用底图卡（需先建立卡图索引）")
             self._update_file_texts()
             if err:
                 self.preview.config(image="", text=f"读取卡图失败：{err}")
@@ -486,11 +600,12 @@ class OverframeDialog(tk.Toplevel):
     def _pick_blank_color(self):
         from tkinter import colorchooser
         rgb, hexcode = colorchooser.askcolor(
-            color=self.blank_color_var.get(), parent=self, title="选空白底色")
+            color=self.blank_color_var.get(), parent=self, title="选纯色底色")
         if not hexcode:
             return
         self.blank_color_var.set(hexcode.upper())
         self.swatch.configure(bg=hexcode)
+        self._update_file_texts()
         self._schedule_preview()
 
     def _export_project(self):
@@ -554,17 +669,15 @@ class OverframeDialog(tk.Toplevel):
 
     def _apply_params(self, params: dict):
         art = params.get("art")
-        self.art_var.set(art if art else overframe.BLANK_ART)
+        self.art_var.set(art if art else overframe.ART_AUTO)
         self.subject_var.set(params.get("subject") or "")
-        self.over_var.set(params.get("over_layer") or "")
-        ff = params.get("frame_file") or ""
-        self.frame_file_var.set(ff if ff and Path(ff).is_file() else "")
+        self.base_card_var.set(str(params.get("base_card") or ""))
+        self.single_layer_var.set(bool(params.get("single_layer", True)))
         self.blank_color_var.set(params.get("blank_color") or "#FFFFFF")
         self.swatch.configure(bg=self.blank_color_var.get())
         self.scale_var.set(float(params.get("scale") or 1.0) * 100)
         self.dx_var.set(int(params.get("dx") or 0))
         self.dy_var.set(int(params.get("dy") or 0))
-        self.lore_var.set(float(params.get("lore_alpha", 1.0)) * 100)
         legacy_border = params.get("border_file")
         if legacy_border:
             overframe.adopt_border(legacy_border)
@@ -579,9 +692,11 @@ class OverframeDialog(tk.Toplevel):
         self._set_frame_labels(self._game_labels, int(params.get("frame") or 1))
 
         self._update_file_texts()
-        # 导入的工程如果是连接怪兽（18 号卡框），按型号重新补算箭头，
-        # 否则 link_markers 还是初始的 0，预览/写入会缺箭头
-        self._on_frame_change()
+        self._schedule_preview()
+
+    def _toggle_auto_subject(self):
+        self._update_file_texts()
+        self._schedule_preview()
 
     def _pick_subject(self):
         p = filedialog.askopenfilename(
@@ -598,40 +713,6 @@ class OverframeDialog(tk.Toplevel):
         self._update_file_texts()
         self._schedule_preview()
 
-    def _pick_over(self):
-        p = filedialog.askopenfilename(
-            parent=self, title="选择超框层图片（整卡 704×1024，alpha 作遮罩）",
-            filetypes=[("图片（PNG 透明）", "*.png *.webp *.jpg *.jpeg *.bmp"),
-                       ("所有文件", "*.*")])
-        if p:
-            self.over_var.set(p)
-            self._update_file_texts()
-            self._schedule_preview()
-
-    def _clear_over(self):
-        self.over_var.set("")
-        self._update_file_texts()
-        self._schedule_preview()
-
-    def _on_frame_change(self):
-        if self._frame() == overframe.LINK_FRAME and not self._markers_ready:
-            self._load_markers()
-        self._schedule_preview()
-
-    def _load_markers(self):
-        self._markers_ready = True
-
-        def work():
-            return overframe.markers_of_card(self.paths, self.card_id)
-
-        def done(result, err):
-            if not self._alive:
-                return
-            self._markers = int(result or 0)
-            self._schedule_preview()
-
-        self.app.run_bg(work, done)
-
     # ------------------------------------------------------------------ 预览
     def _schedule_preview(self):
         if not self._alive:
@@ -642,6 +723,37 @@ class OverframeDialog(tk.Toplevel):
             except Exception:
                 pass
         self._preview_job = self.after(50, self._render_preview)
+
+    def _fit_preview(self, img):
+        """按预览区实际大小缩放，避免高 DPI 缩放下整卡被窗口裁掉一截。"""
+        aw = self.preview.winfo_width()
+        ah = self.preview.winfo_height()
+        if aw < 60 or ah < 60:
+            aw, ah = 380, 540
+        # 系统缩放（125%/150%）会把图片按物理像素放大，这里给个保守上限，
+        # 宁可留白也不要让整卡被预览区裁掉。
+        aw = min(aw, 380)
+        ah = min(ah, 560)
+        disp = img.copy()
+        disp.thumbnail((max(80, aw - 20), max(120, ah - 20)), Image.BILINEAR)
+        self._photo = ImageTk.PhotoImage(disp)
+        self.preview.config(image=self._photo, text="")
+        return disp
+
+    def _on_preview_resize(self, event=None):
+        if getattr(self, '_last_img', None) is None:
+            return
+        if self._pv_job:
+            try:
+                self.after_cancel(self._pv_job)
+            except Exception:
+                pass
+        self._pv_job = self.after(120, self._refit_preview)
+
+    def _refit_preview(self):
+        self._pv_job = None
+        if self._alive and getattr(self, '_last_img', None) is not None:
+            self._fit_preview(self._last_img)
 
     def _render_preview(self):
         self._preview_job = None
@@ -656,20 +768,49 @@ class OverframeDialog(tk.Toplevel):
         if sig == self._last_sig:
             return
         try:
-            img = overframe.render(self.paths, self.card_id, fast=True,
-                                   layout=self._layout(), **params)
+            img = overframe.preview(self.paths, self.card_id, fast=True,
+                                    layout=self._layout(), **params)
         except Exception as e:
             self.preview.config(image="", text=f"预览失败：{e}")
             self.preview_info.set("")
             return
         self._last_sig = sig
-        disp = img.copy()
-        disp.thumbnail((420, 580), Image.BILINEAR)
-        self._photo = ImageTk.PhotoImage(disp)
-        self.preview.config(image=self._photo, text="")
+        self._last_img = img
+        disp = self._fit_preview(img)
+        base = self._base_card()
+        # 溢出量是判断「算不算超框」的硬指标：<=0 说明主体还没探出插图窗，
+        # 写进去只是一张普通换图（游戏里看不到跨框效果）。
+        # 放大不设上限——想盖住卡名栏也允许，只在超出卡面时提示会被裁掉。
+        over_px = None
+        bleed_txt = ""
+        if params["subject"]:
+            try:
+                sub = overframe.subject_image(params["subject"])
+                ax, ay, aw, ah = overframe.art_box(self._layout())
+                over_px = overframe.subject_overflow(
+                    sub.width, sub.height, aw, ah, params["scale"])
+                geo = overframe.subject_bleed(
+                    sub.width, sub.height, aw, ah, ax, ay,
+                    params["scale"], params["dx"], params["dy"])
+                worst = max(geo["bleed"])
+                if worst > overframe.OVERFLOW_WARN:
+                    bleed_txt = f" · 超出卡面 {worst}px（会被裁掉）"
+            except Exception:
+                over_px = None
+        if params.get("direct"):
+            over_txt = " · 整卡直出（素材自带超框排版）"
+        elif over_px is None:
+            over_txt = " · 无主体（不跨框）"
+        elif over_px > 0:
+            over_txt = f" · 探出框线 {over_px}px"
+        else:
+            over_txt = f" · 未探出框线（差 {abs(over_px)}px，调大缩放）"
         self.preview_info.set(
             f"输出 {overframe.CARD_W}×{overframe.CARD_H} · 预览 {disp.width}×{disp.height}"
-            f" · 卡框 {self._frame():02d} {overframe.frame_name(self._frame())}")
+            f" · 卡框 {self._frame():02d} {overframe.frame_name(self._frame())}"
+            + over_txt + bleed_txt
+            + (" · 单层写入（不用底图卡）" if self.single_layer_var.get()
+               else (f" · 底图卡 {base}" if base else " · 没有可用底图卡（不能写入）")))
 
     # ------------------------------------------------------------------ 动作
     def _disable(self, busy_text):
@@ -690,9 +831,22 @@ class OverframeDialog(tk.Toplevel):
         if not params["art"]:
             messagebox.showwarning("提示", "还没有卡图背景。请选择图片或使用游戏原图。", parent=self)
             return
+        single = bool(self.single_layer_var.get()) or bool(params.get("direct"))
+        base = 0 if single else self._base_card()
+        if not single and not base:
+            messagebox.showwarning(
+                "没有底图卡",
+                "没找到可用的底图卡。游戏是用「一张普通卡 + 一层超框叠图」拼出超框卡的，\n"
+                "底图卡负责提供插图窗里的画。请先在卡图浏览里建立卡图索引再试。",
+                parent=self)
+            return
+        how = ("单层：本卡贴图自带窗内画面，不写底图卡" if single
+               else f"双层：底图卡 {self.base_card_text.get()} 补窗内的画")
         if not messagebox.askyesno(
                 "确认制作",
                 f"将为 {self.card_id}（{self.card_name}）合成超框卡图并写入游戏，\n"
+                f"卡框 {self._frame():02d} {overframe.frame_name(self._frame())}，"
+                f"{how}。\n"
                 "同时把这张卡登记为超框。原版文件会自动备份。\n\n"
                 "游戏正在运行的话请先关闭。确定继续？", parent=self):
             return
@@ -706,22 +860,30 @@ class OverframeDialog(tk.Toplevel):
                         and Path(params["art"]).resolve() == Path(self._base_path).resolve()
                         else Path(params["art"]).name)
         sub_name = Path(params["subject"]).name if params["subject"] else ""
-        over_name = Path(params["over_layer"]).name if params["over_layer"] else ""
+        auto_subject = (self.subject_var.get() == "" and params["subject"] is not None)
+        if auto_subject:
+            sub_name = "（跟随卡图）"
 
         def work():
-            img = overframe.render(paths, card_id, layout=self._layout(), **params)
-            res = overframe.apply(paths, manifest, card_id, img)
+            lay = self._layout()
+            # 双层：底图卡写插图，本卡只写探出插图窗的叠图
+            layers = overframe.split_layers(paths, card_id, layout=lay, **params)
+            res = overframe.apply(paths, manifest, card_id, layers["over"],
+                                  base_card=base or None,
+                                  base_image=None if single else layers["base"])
             res["edit_saved"] = overframe.save_edit(
                 card_id, art=params["art"], art_name=art_name,
-                subject=params["subject"], subject_name=sub_name,
+                subject=self.subject_var.get(), subject_name=sub_name,
+                auto_subject=bool(self.auto_subject_var.get()),
+                direct=bool(params.get("direct")),
                 scale=params["scale"], dx=params["dx"], dy=params["dy"],
-                lore_alpha=params["lore_alpha"], border=params["border"],
-                frame=params["frame"], art_rel=res.get("rel", ""),
-                art_rels=res.get("rels"), frame_source=params["frame_source"],
-                frame_file=params["frame_file"], over_layer=params["over_layer"],
-                over_name=over_name,
+                border=params["border"], frame=params["frame"],
+                art_rel=res.get("rel", ""), art_rels=res.get("rels"),
                 blank_color=params["blank_color"], ids=res.get("ids"),
-                layout=self._layout())
+                layout=lay, base_card=res.get("base_card"),
+                base_rels=res.get("base_rels"),
+                single_layer=single,
+                keep_frame=params["keep_frame"])
             return res
 
         def done(result, err):
@@ -767,7 +929,8 @@ class OverframeDialog(tk.Toplevel):
         if not p:
             return
         try:
-            img = overframe.render(self.paths, self.card_id, layout=self._layout(), **params)
+            img = overframe.preview(self.paths, self.card_id,
+                                    layout=self._layout(), **params)
             img.save(p)
         except Exception as e:
             messagebox.showerror("导出失败", str(e), parent=self)
@@ -812,7 +975,7 @@ class OverframeDialog(tk.Toplevel):
             self._saved_layout = 0
             self.art_var.set(overframe.BLANK_ART)
             self.subject_var.set("")
-            self.over_var.set("")
+            self.base_card_var.set("")
             self._load_initial()
 
         self.app.run_bg(work, done)

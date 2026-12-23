@@ -42,9 +42,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='MD卡图Mod工具',
     debug=False,
     bootloader_ignore_signals=False,
@@ -58,4 +57,16 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+# 文件夹模式（onedir）：单文件模式每次启动都要把 79MB 解压到系统临时目录，
+# 既慢又容易被杀毒软件拦下来，这里改成目录形式
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='MD卡图Mod工具',
 )

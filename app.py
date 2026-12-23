@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 MD 卡图 Mod 工具 主界面
-Tab1: Mod 整包替换   Tab2: 卡图浏览换图   Tab3: 还原管理
+Tab1: Mod 整包替换   Tab2: 卡图浏览换图（含整卡预览）   Tab3: 还原管理
 """
 import io
 import queue
@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import cards
+import cardmeta
 import core
 import overframe
 import UnityPy
@@ -178,12 +179,13 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("MD 卡图 Mod 工具")
-        # 默认高度按屏幕可用空间取较大值，保证卡图替换按钮不被裁掉
+        # 默认尺寸跟着（逻辑）屏幕走：超出屏幕就会被系统裁掉右侧预览。
+        # 150% 缩放下逻辑屏幕约 1280×720，所以高度上限要留出任务栏。
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w = min(1100, max(980, sw - 200))
-        h = min(900, max(720, sh - 160))
+        w = min(1280, max(900, sw - 40))
+        h = min(1000, max(620, sh - 70))
         self.geometry(f"{w}x{h}")
-        self.minsize(900, 680)
+        self.minsize(min(900, w), min(620, h))
 
         self.cfg = core.load_config()
         root = self.cfg.get("game_root")
@@ -796,6 +798,8 @@ class CropDialog(tk.Toplevel):
 # ================= Tab2: 卡图浏览换图 =================
 
 # 卡图版本显示模式：跟随游戏语言 / 固定某一地区 / 并排对比
+# 镜像预览视图：卡图=游戏里那张插图；整卡=装进卡框的完整卡面
+VIEW_MODES = [("卡图", "art"), ("整卡", "card")]
 ART_MODES = [("自动（跟随语言）", "auto"), ("TCG", "tcg"),
              ("OCG", "ocg"), ("并排对比", "both")]
 KIND_LABEL = {"tcg": "TCG（和谐版）", "ocg": "OCG（原版）"}
@@ -882,6 +886,28 @@ class CardTab(ttk.Frame):
         over_cb.pack(side=tk.LEFT)
         over_cb.bind("<<ComboboxSelected>>", lambda _e: self.search())
 
+        # 筛选：卡牌元数据（卡种/属性/种族/等级），数据来自一次性下载的本地卡表
+        self._meta = None        # {卡号: {t,lv,r,a}}
+        self._meta_busy = False
+        meta = ttk.Frame(self)
+        meta.pack(fill=tk.X, padx=8, pady=(0, 4))
+        self.kind_filter = tk.StringVar(value=cardmeta.KINDS[0][0])
+        self.attr_filter = tk.StringVar(value=cardmeta.ATTRS[0][0])
+        self.race_filter = tk.StringVar(value=cardmeta.RACES[0][0])
+        self.level_filter = tk.StringVar(value=cardmeta.LEVELS[0])
+        for label, var, values, width in (
+                ("卡种:", self.kind_filter, [k for k, _v in cardmeta.KINDS], 7),
+                ("属性:", self.attr_filter, [k for k, _v in cardmeta.ATTRS], 5),
+                ("种族:", self.race_filter, [k for k, _v in cardmeta.RACES], 8),
+                ("等级/阶级/连接:", self.level_filter, cardmeta.LEVELS, 5)):
+            ttk.Label(meta, text=label).pack(side=tk.LEFT, padx=(6, 2))
+            cb = ttk.Combobox(meta, textvariable=var, state="readonly",
+                              values=values, width=width)
+            cb.pack(side=tk.LEFT)
+            cb.bind("<<ComboboxSelected>>", lambda _e: self.search())
+        ttk.Button(meta, text="清空条件", command=self._clear_meta_filter).pack(
+            side=tk.LEFT, padx=8)
+
         body = ttk.Frame(self)
         body.pack(fill=tk.BOTH, expand=True, padx=8)
 
@@ -923,13 +949,24 @@ class CardTab(ttk.Frame):
         right.pack_propagate(False)
         head = ttk.Frame(right)
         head.pack(fill=tk.X)
-        ttk.Label(head, text="当前卡图预览:").pack(side=tk.LEFT)
+        self.preview_title = tk.StringVar(value="当前卡图预览:")
+        ttk.Label(head, textvariable=self.preview_title).pack(side=tk.LEFT)
         # 和谐卡（tcg/ocg 双版本）可按游戏语言展示，也可并排对比
         self._art_mode = tk.StringVar(value=ART_MODES[0][0])
         mode_cb = ttk.Combobox(head, textvariable=self._art_mode, state="readonly",
                                width=13, values=[m[0] for m in ART_MODES])
         mode_cb.pack(side=tk.RIGHT)
         mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_view())
+
+        # 视图：卡图（原来那张插图）/ 整卡（装进卡框的完整卡面）
+        view = ttk.Frame(right)
+        view.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(view, text="显示:").pack(side=tk.LEFT)
+        self._view_mode = tk.StringVar(value=VIEW_MODES[0][0])
+        v_cb = ttk.Combobox(view, textvariable=self._view_mode, state="readonly",
+                            width=9, values=[m[0] for m in VIEW_MODES])
+        v_cb.pack(side=tk.LEFT, padx=(4, 0))
+        v_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_view_mode())
         self.preview_box = ttk.Frame(right)
         # 底部操作区先从下往上占位，窗口较矮时优先保证按钮可见
         self.replace_btn = ttk.Button(right, text="选择本地图片替换此卡图",
@@ -952,16 +989,25 @@ class CardTab(ttk.Frame):
             self._pv_labels.append(lbl)
             self._pv_caps.append(cap)
         self._pv_photos = []
-        self.preview_box.pack(pady=6)
+        # 预览按实际可用空间缩放，窗口变化时重绘（整卡竖图最容易顶到底部按钮）
+        self._pv_last = None
+        self._pv_size = (0, 0)
+        self._pv_resize_job = None
+        self.preview_box.bind("<Configure>", self._on_preview_resize)
+        # 卡名与信息栏也贴底压在上面的按钮之上：竖版整卡很高，这两行若跟在预览后面
+        # 往下排，窗口不够高时会被底部按钮压住。
+        self.info_var = tk.StringVar(value="未选择卡片")
+        self.info_lab = ttk.Label(right, textvariable=self.info_var, wraplength=280)
+        self.info_lab.pack(side=tk.BOTTOM, anchor=tk.W, pady=(0, 4))
         # 卡名：只读输入框，可用鼠标拖选、右键复制
         self.name_var = tk.StringVar()
         name_e = tk.Entry(right, textvariable=self.name_var, state="readonly",
                           relief="flat", highlightthickness=0, font="TkDefaultFont",
                           readonlybackground=ttk.Style().lookup("TFrame", "background"))
-        name_e.pack(fill=tk.X, pady=(0, 4))
+        name_e.pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 4))
         _attach_entry_menu(name_e, readonly=True)
-        self.info_var = tk.StringVar(value="未选择卡片")
-        ttk.Label(right, textvariable=self.info_var, wraplength=280).pack(anchor=tk.W)
+        # 预览占满剩余空间
+        self.preview_box.pack(fill=tk.BOTH, expand=True, pady=6)
 
         self._try_open_db()
 
@@ -1083,6 +1129,17 @@ class CardTab(ttk.Frame):
         if self._search_idx is None:
             self._build_search_index()
         over_mode = self.over_filter.get()
+        # 元数据筛选（卡种/属性/种族/等级）：数据来自本地卡表，未下载时先提示下载
+        kind = dict(cardmeta.KINDS).get(self.kind_filter.get(), 0)
+        attr = dict(cardmeta.ATTRS).get(self.attr_filter.get(), 0)
+        race = dict(cardmeta.RACES).get(self.race_filter.get(), 0)
+        level = self.level_filter.get()
+        need_meta = bool(kind or attr or race or level != "全部")
+        if need_meta and not self._meta:
+            self._meta = cardmeta.load()
+        if need_meta and not self._meta:
+            self._request_meta()
+            return
         # 关键词匹配：卡号 / 中文名 / 英文名 / 日文名 / 超框（全部小写后子串匹配）
         rows = []
         for cid, pref, blob, is_over in self._search_idx:
@@ -1091,6 +1148,8 @@ class CardTab(ttk.Frame):
             if over_mode == "仅超框" and not is_over:
                 continue
             if over_mode == "仅普通" and is_over:
+                continue
+            if need_meta and not cardmeta.match(self._meta.get(int(cid)), kind, attr, race, level):
                 continue
             rows.append((cid, pref))
         # 已替换卡号集合（清单文件经索引反查，含 local/stream 两根）
@@ -1102,6 +1161,39 @@ class CardTab(ttk.Frame):
         self._all_rows = rows
         self._page = 0
         self._render_page()
+
+    def _clear_meta_filter(self):
+        self.kind_filter.set(cardmeta.KINDS[0][0])
+        self.attr_filter.set(cardmeta.ATTRS[0][0])
+        self.race_filter.set(cardmeta.RACES[0][0])
+        self.level_filter.set(cardmeta.LEVELS[0])
+        self.search()
+
+    def _request_meta(self):
+        """首次按元数据筛选时，提示并下载卡表（只下载一次，之后离线）"""
+        if self._meta_busy:
+            return
+        if not messagebox.askyesno(
+                "需要卡牌数据",
+                "按卡种 / 属性 / 种族 / 等级筛选，需要一次性下载公开卡表（约 2.4 MB）。\n"
+                "数据只保存在本地，之后筛选完全离线。现在下载？"):
+            self._clear_meta_filter()
+            return
+        self._meta_busy = True
+        prev = self.index_var.get()
+        self.index_var.set("正在下载卡牌数据…")
+
+        def done(result, err):
+            self._meta_busy = False
+            self.index_var.set(prev)
+            if err:
+                messagebox.showerror("下载失败", f"卡牌数据下载失败：\n{err}")
+                self._clear_meta_filter()
+                return
+            self._meta = cardmeta.load()
+            self.search()
+
+        self.app.run_bg(cardmeta.download, done)
 
     def _goto_page(self, page):
         if page < 0 or page * self._page_size >= len(self._all_rows):
@@ -1263,38 +1355,185 @@ class CardTab(ttk.Frame):
             return ocg
         return tcg or ocg or card_rows[0]
 
+    # ------------------------------------------------------------------ 整卡
+    def _view_key(self) -> str:
+        return dict(VIEW_MODES).get(self._view_mode.get(), 'art')
+
+    def _sync_view_controls(self):
+        full = self._view_key() == 'card'
+        self.preview_title.set('当前卡面预览:' if full else '当前卡图预览:')
+
+    def _on_view_mode(self):
+        """切换「卡图 / 整卡」：整卡是把卡图装进卡框的完整卡牌。"""
+        self._sync_view_controls()
+        self._refresh_view()
+
+    def _card_frame(self) -> int:
+        """这张卡的卡框型号：按卡型自动定（认不出时按效果怪兽）。"""
+        try:
+            import cardmeta
+            t = (cardmeta.load().get(int(self.current_card)) or {}).get('t')
+            if t:
+                return overframe.frame_for_type(int(t))
+        except Exception:
+            pass
+        return overframe.LAYOUT_NORMAL
+
+    def _card_layout(self, frame: int) -> int:
+        """卡型版式号，同时决定用哪张卡片法线。
+
+        游戏里法线是按版式分的（实测）：
+            CardNormal_RNA   普通卡
+            CardNormal_Pen   灵摆卡
+            CardNormal_Link  连接卡
+        所以版式号要跟着卡框型号走，不能一律当普通卡：
+            灵摆组（13~19）→ 13
+            连接（18）      → 18
+            其余            → 1"""
+        if frame in overframe.PENDULUM:
+            return overframe.LAYOUT_PENDULUM
+        if int(frame) == overframe.LINK_FRAME:
+            return overframe.LINK_FRAME
+        # 卡型拿不到时退一步看原图尺寸：灵摆插图是 512×1024 竖图，
+        # 但超框贴图也是竖图，所以必须排除 over 行
+        if self.current_row and not self.current_row.get('over'):
+            if int(self.current_row.get('h') or 0) > int(self.current_row.get('w') or 0):
+                return overframe.LAYOUT_PENDULUM
+        return overframe.LAYOUT_NORMAL
+
+    def _is_over(self, row=None) -> bool:
+        """这张卡是不是「整卡形态」的超框贴图。
+
+        游戏里 412 张卡的贴图（22768 / 22804 / 3106 …）本身就是 512×1024 的
+        **完整卡面**：卡框、名称栏、效果框都画在图里。再套一次卡框会变成
+        「框套框」，所以整卡视图对它们直接原样展示。
+
+        判定**只能看索引里的 over 标记**（来自 container 路径是 .png /
+        宽度 ≥704）。不能只看「竖图」——灵摆卡的插图同样是 512×1024，
+        按尺寸判会把灵摆卡误当成整卡、连卡框都不画。"""
+        row = row if row is not None else self.current_row
+        if not row:
+            return False
+        if row.get('over'):
+            return True
+        # 本工具写入的是 512×1024 的 .bmp，索引的 over 规则认不出来，
+        # 用 of_card_asset 登记表兜底：登记过就是超框。
+        if self.current_card:
+            try:
+                return overframe.is_registered(self.app.paths, int(self.current_card))
+            except Exception:
+                return False
+        return False
+
+    def _full_card_image(self, art, row=None, fast=False):
+        """整卡视图：普通卡把插图装进卡框；超框卡原样展示（它已经是整张卡面）。"""
+        row = row if row is not None else self.current_row
+        if self._is_over(row):
+            # 已经是整卡：read_card_art 已把 512×1024 拉伸回 704×1024、alpha 置不透明
+            card = art.convert('RGBA')
+            if card.size != (overframe.CARD_W, overframe.CARD_H):
+                card = card.resize((overframe.CARD_W, overframe.CARD_H),
+                                   Image.LANCZOS)
+        else:
+            frame = self._card_frame()
+            card = overframe.full_card(self.app.paths, self.current_card, art,
+                                       frame=frame,
+                                       layout=self._card_layout(frame), fast=fast)
+        return card
+
+    def _on_preview_resize(self, event=None):
+        """预览区尺寸变化后重排，让整卡竖图始终完整显示。"""
+        if not self._pv_last:
+            return
+        w = event.width if event is not None else 0
+        h = event.height if event is not None else 0
+        if abs(w - self._pv_size[0]) < 10 and abs(h - self._pv_size[1]) < 10:
+            return
+        if self._pv_resize_job:
+            try:
+                self.after_cancel(self._pv_resize_job)
+            except Exception:
+                pass
+        self._pv_resize_job = self.after(120, self._rerender_preview)
+
+    def _rerender_preview(self):
+        self._pv_resize_job = None
+        if self._pv_last:
+            self._show_images(*self._pv_last)
+
     def _show_images(self, rows, card_rows):
-        """渲染 1 张大图，或并排 2 张小图并标注 TCG/OCG、新版/旧版"""
+        """渲染 1 张大图，或并排 2 张小图并标注 TCG/OCG、新版/旧版。
+
+        「整卡」视图下把卡图装进卡框，展示成一张完整卡牌。"""
         for i, cell in enumerate(self._pv_cells):
             cell.grid_remove()
-            self._pv_caps[i].config(text="")
+            self._pv_caps[i].config(text='')
         self._pv_photos = []
+        full = self._view_key() == 'card'
         both = len(rows) > 1
-        size = 132 if both else 280
+        self._pv_last = (rows, card_rows)
+        # 按预览区实际大小算：写死像素会让竖版整卡顶到底部按钮上被压住
+        bw = self.preview_box.winfo_width()
+        bh = self.preview_box.winfo_height()
+        if bw < 80 or bh < 80:
+            bw, bh = (440, 470) if both else (310, 470)
+        n = 2 if both else 1
+        size = (max(80, bw // n - 14), max(120, bh - 36))
+        self._pv_size = (bw, bh)
         for i, row in enumerate(rows[:2]):
             cell = self._pv_cells[i]
             cell.grid(row=0, column=i, padx=3)
             tag = self._bundle_tag(row, card_rows)
             if both:
-                cap = KIND_LABEL.get(row["kind"], "")
-                cap += f" · {tag}" if tag else ""
+                cap = KIND_LABEL.get(row['kind'], '')
+                cap += f' · {tag}' if tag else ''
             else:
                 cap = tag
+            if full:
+                cap = (cap + ' · ' if cap else '') + '整卡'
             self._pv_caps[i].config(text=cap)
-            try:
-                img = cards.read_card_art(self.app.paths, row["root"], row["rel"],
-                                          row["path_id"],
-                                          overframe=row.get("over", False))
-            except Exception:
-                img = None
+            img = self._render_art(row)
             if img is None:
-                self._pv_labels[i].config(image="", text="无法读取卡图")
-            else:
-                disp = img.copy()
-                disp.thumbnail((size, size))
-                ph = ImageTk.PhotoImage(disp)
-                self._pv_photos.append(ph)
-                self._pv_labels[i].config(image=ph, text="")
+                self._pv_labels[i].config(image='', text='无法读取卡图')
+                continue
+            if full:
+                try:
+                    img = self._full_card_image(img)
+                except Exception as e:
+                    self._pv_labels[i].config(
+                        image='', text=f'整卡合成失败：{e}')
+                    continue
+            disp = img.copy()
+            disp.thumbnail(size)
+            ph = ImageTk.PhotoImage(disp)
+            self._pv_photos.append(ph)
+            self._pv_labels[i].config(image=ph, text='')
+
+    def _render_art(self, row):
+        """读一张卡图。超框卡分两种显示：
+        卡图 = 游戏里那张贴图本身（拉伸回 704×1024）；整卡 = 按双层结构合成后的卡面。"""
+        try:
+            over = self._is_over(row)
+            img = cards.read_card_art(self.app.paths, row['root'], row['rel'],
+                                       row['path_id'],
+                                       overframe=over, keep_alpha=over)
+            if (img is not None and over and self.current_card
+                    and self._view_key() == 'card'):
+                img = overframe.saved_preview(self.app.paths,
+                                              int(self.current_card), img)
+            elif img is not None and over:
+                img = img.convert('RGBA')
+                img.putalpha(255)
+            elif (img is not None and self._view_key() != 'card'
+                    and img.height >= img.width * 1.9):
+                # 灵摆原画是 512×1024 的全身立绘，卡面只取上半部分（约 57%）。
+                # 只有「卡图」单图视图在这里裁；「整卡」交给 full_card 里的
+                # fit_art_window 处理，两边取景才一致
+                img = img.crop((0, 0, img.width,
+                                round(img.width * 1.133)))
+            return img
+        except Exception:
+            return None
 
     def _refresh_view(self):
         """切换版本模式后重绘当前卡"""
@@ -1302,20 +1541,39 @@ class CardTab(ttk.Frame):
             self._show_card(self.current_card)
 
     def export_art(self):
+        """导出：卡图视图导出游戏里那张插图；整卡视图导出装进卡框的完整卡面。
+
+        整卡视图下导出的就是预览里看到的样子，不写回游戏。"""
         if not self.current_row:
             messagebox.showinfo("提示", "请先在左侧选择一张卡片")
             return
         row = self.current_row
+        full = self._view_key() == 'card'
+        suffix = "_card" if full else ""
         p = filedialog.asksaveasfilename(
-            defaultextension=".png", initialfile=f"{self.current_card}.png",
+            defaultextension=".png",
+            initialfile=f"{self.current_card}{suffix}.png",
             filetypes=[("PNG 图片", "*.png")])
-        if p:
+        if not p:
+            return
+        if not full:
             if cards.export_card_art(self.app.paths, row["root"], row["rel"],
                                      Path(p), row["path_id"],
                                      overframe=row.get("over", False)):
                 messagebox.showinfo("完成", f"已导出到 {p}")
             else:
                 messagebox.showerror("失败", "无法导出该卡图")
+            return
+        art = self._render_art(row)
+        if art is None:
+            messagebox.showerror("失败", "无法读取该卡图")
+            return
+        try:
+            self._full_card_image(art).save(p)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+            return
+        messagebox.showinfo("完成", f"已导出整张卡面到 {p}")
 
     def open_overframe(self):
         """打开超框卡图制作对话框（背景 / 卡框 / 主体 / 边框特效）"""
@@ -1586,6 +1844,14 @@ class RestoreTab(ttk.Frame):
             except OSError as e:
                 failed.append(f"{rel}: {e}")
         cards.invalidate_replaced_cache()
+        # 还原后索引里的尺寸/over 标记要跟着退回原版，否则浏览页和状态栏
+        # 一直显示改后的 512×1024，看起来像“没还原”
+        try:
+            cards.refresh_bundles(self.app.paths, [
+                r if r.split("/", 1)[0] in (core.ROOT_LOCAL, core.ROOT_STREAM)
+                else f"{core.ROOT_LOCAL}/{r}" for r in targets])
+        except Exception:
+            pass
         # 还原了超框卡：撤销登记并清掉编辑记录，否则预览还会带出旧素材
         forgotten = 0
         target_set = set(targets)
@@ -1620,8 +1886,17 @@ class RestoreTab(ttk.Frame):
             return
         if not messagebox.askyesno("确认", "将全部还原为原版状态（含删除新增文件），确定？"):
             return
-        restored, deleted, failed = core.restore_all(self.app.paths, self.app.get_manifest())
+        manifest = self.app.get_manifest()
+        before = list(manifest.entries().keys())
+        restored, deleted, failed = core.restore_all(self.app.paths, manifest)
         cards.invalidate_replaced_cache()
+        # 全部还原后同样要把索引刷回原版尺寸（含被删除的新增文件）
+        try:
+            cards.refresh_bundles(self.app.paths, [
+                r if r.split("/", 1)[0] in (core.ROOT_LOCAL, core.ROOT_STREAM)
+                else f"{core.ROOT_LOCAL}/{r}" for r in before])
+        except Exception:
+            pass
         try:
             for cid in overframe.saved_cards():
                 overframe.forget(self.app.paths, self.app.get_manifest(), int(cid))
@@ -1636,4 +1911,18 @@ class RestoreTab(ttk.Frame):
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    # 打包成 exe 后没有控制台，启动阶段的异常会静默退出；把堆栈写到 exe 旁边
+    # 的 crash.log，出问题时可以直接看原因
+    try:
+        App().mainloop()
+    except Exception:
+        import traceback
+        _text = traceback.format_exc()
+        for _target in (core.TOOL_DIR / 'crash.log',
+                        Path(__file__).with_name('crash.log')):
+            try:
+                _target.write_text(_text, encoding='utf-8')
+                break
+            except OSError:
+                continue
+        raise SystemExit(1)

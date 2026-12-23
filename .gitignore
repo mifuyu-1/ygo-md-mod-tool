@@ -22,7 +22,13 @@ card_index.sqlite
 game_card_names.json
 card_names_full.json
 cards.json
+card_meta.json.gz
 config.json
+crash.log
+
+# 游戏解包素材 / 二次派生资源（版权内容，禁止上传）
+# tools/border 是自制渐变，随仓库分发；解包出来的东西一律不进库
+tools/foil/
 
 # 本地 Mod 文件（他人作品/版权内容，禁止上传）
 mod下载文件/
@@ -51,3 +57,13 @@ Desktop.ini
 .ruff_cache/
 .coverage
 htmlcov/
+
+# 本地验证脚本与沙盒（量卡框几何 / 登记表读写 / 写入还原回归，不进仓库）
+_probe/
+_q/
+_pyi_tmp/
+_err*.txt
+_out*.txt
+
+# 旧实现备份（含镜碎等已下线功能，只在本地留存）
+旧版备份_*/

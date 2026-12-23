@@ -337,6 +337,48 @@ def rel_card_map(conn, rels) -> dict[str, str]:
 
 # ---------------- 卡图读取与替换 ----------------
 
+def refresh_bundles(paths: Paths, rels) -> int:
+    """只重扫指定的几个 Bundle，更新尺寸和 over 标记。
+
+    超框写入后调用：整表重建太慢，但不刷新的话索引里还是旧的 512×512，
+    浏览页和状态栏会一直显示成“没改”。
+
+    over 只按原版规则判定（.png container 或宽 704），不因为本工具改过就
+    标成超框——普通卡做成超框之后仍然是普通卡。
+    """
+    items = [str(r).replace('\\', '/') for r in (rels or []) if r]
+    if not items:
+        return 0
+    conn = init_db()
+    n = 0
+    try:
+        for full in dict.fromkeys(items):
+            if '/' not in full:
+                continue
+            root, rel = full.split('/', 1)
+            path = paths.bundle_path(full)
+            if not path.is_file():
+                # 文件已被删掉（新增文件还原时删除）：索引里的旧记录也要清掉，
+                # 否则浏览页还按已删除的竖图显示
+                conn.execute("DELETE FROM cards WHERE root=? AND rel_path=?",
+                             (root, rel))
+                continue
+            rows = _inspect_bundle(root, path)
+            conn.execute("DELETE FROM cards WHERE root=? AND rel_path=?",
+                         (root, rel))
+            if rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO cards"
+                    "(card_id,root,rel_path,path_id,width,height,format,mip,kind,over)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                n += len(rows)
+        conn.commit()
+    finally:
+        conn.close()
+    invalidate_replaced_cache()
+    return n
+
+
 def _find_texture(env, path_id: int):
     for obj in env.objects:
         if obj.type == ClassIDType.Texture2D and obj.path_id == path_id:
@@ -356,11 +398,12 @@ OVERFRAME_W, OVERFRAME_H = 704, 1024
 
 
 def read_card_art(paths: Paths, root: str, rel: str, path_id: int | None = None,
-                  overframe: bool = False):
+                  overframe: bool = False, keep_alpha: bool = False):
     """从指定根目录读取卡图（用于预览）。
     overframe=True 用于超框美术，需按游戏内展示还原两点：
       1) alpha 是游戏端合成用遮罩（框外溢出部分/效果框延续），不是透明度 → 置为不透明；
-      2) 官方贴图把 704×1024 横向压缩成 512×1024 存放 → 拉伸回卡片比例，否则看起来被压扁"""
+      2) 官方贴图把 704×1024 横向压缩成 512×1024 存放 → 拉伸回卡片比例，否则看起来被压扁
+    keep_alpha=True 时保留遮罩 alpha，交给调用方合成（双层超框预览用）。"""
     base = paths.data_dir if root == ROOT_LOCAL else paths.stream_dir
     bundle = base / rel
     if not bundle.exists():
@@ -378,7 +421,8 @@ def read_card_art(paths: Paths, root: str, rel: str, path_id: int | None = None,
                 break
     if img is not None and overframe:
         img = img.convert("RGBA")
-        img.putalpha(255)
+        if not keep_alpha:
+            img.putalpha(255)
         if img.size != (OVERFRAME_W, OVERFRAME_H):
             img = img.resize((OVERFRAME_W, OVERFRAME_H), Image.LANCZOS)
     return img
