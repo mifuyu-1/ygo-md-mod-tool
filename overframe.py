@@ -59,20 +59,19 @@ SUBJECT_MASK_ALPHA = 4
 SUBJECT_ALPHA = 12
 
 # 边框效果：互斥单选，名字会进 edits.json，别随便改
-EFFECT_PRISMATIC = 'prismatic'
+# 每个名字都必须在 _border_file() 里有对应素材，否则选了等于没叠
 EFFECT_IRIDESCENT = 'iridescent'
 EFFECT_GLORY = 'glory'
 EFFECT_OFFICIAL = 'official'
 EFFECT_KEEP = 'keep'
-EFFECTS = (EFFECT_PRISMATIC, EFFECT_IRIDESCENT, EFFECT_GLORY,
-           EFFECT_OFFICIAL, EFFECT_KEEP)
+EFFECTS = (EFFECT_IRIDESCENT, EFFECT_GLORY, EFFECT_OFFICIAL, EFFECT_KEEP)
 EFFECT_LABELS = {
-    EFFECT_PRISMATIC: '棱彩（按卡型配色）',
     EFFECT_IRIDESCENT: '虹彩（整圈艳彩虹）',
     EFFECT_GLORY: '幻彩（柔和淡彩环带）',
     EFFECT_OFFICIAL: '官方（软珍珠膜）',
     EFFECT_KEEP: '不改边框',
 }
+DEFAULT_EFFECT = EFFECT_OFFICIAL
 
 # 连接怪兽卡框号
 LINK_FRAME = 18

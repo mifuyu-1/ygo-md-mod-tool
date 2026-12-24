@@ -87,9 +87,13 @@ class OverframeDialog(tk.Toplevel):
         self._refresh_border_options()
         saved_border = overframe.normalize_border(edit.get("border")) or Path(
             str(legacy_border or "")).name
+        # 旧记录里可能是已经下线的效果名（比如 prismatic），匹配不到就落到默认效果
+        default_lab = next(
+            (lab for lab, name in self._border_options
+             if name == overframe.DEFAULT_EFFECT), self._border_options[0][0])
         self.border_var = tk.StringVar(value=next(
             (lab for lab, name in self._border_options if name == saved_border),
-            self._border_options[0][0]))
+            default_lab))
         self.scale_var = tk.DoubleVar(value=float(edit.get("scale", 1.0)) * 100)
         self.dx_var = tk.DoubleVar(value=int(edit.get("dx", 0)))
         self.dy_var = tk.DoubleVar(value=int(edit.get("dy", 0)))
@@ -423,6 +427,7 @@ class OverframeDialog(tk.Toplevel):
                         subject = cand
                 except Exception:
                     pass
+        border = self._border()
         return {
             "art": art,
             "subject": subject,
@@ -430,7 +435,10 @@ class OverframeDialog(tk.Toplevel):
             "scale": float(self.scale_var.get()) / 100.0,
             "dx": int(self.dx_var.get()),
             "dy": int(self.dy_var.get()),
-            "border": self._border(),
+            # border 是编辑记录/工程文件里的存档键，effect 才是合成用的参数名，
+            # preview() 和 split_layers() 只认 effect，少了它就永远是默认边框
+            "border": border,
+            "effect": border,
             "frame": self._frame(),
             "blank_color": self.blank_color_var.get(),
             # 官方结构：叠图自带完整卡面（名称栏+卡框+效果框），插图窗挖洞。

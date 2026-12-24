@@ -1035,6 +1035,17 @@ class CardTab(ttk.Frame):
             except Exception:
                 self.conn = None
 
+    def reload(self):
+        """文件被外部改动（还原/写入）后重建缓存：
+        搜索索引里的超框标记、已改卡号集合、当前预览都会过期，必须一起重来"""
+        self._search_idx = None
+        self._over_map = None
+        if self.conn is None:
+            return
+        self.search()
+        if self.current_card:
+            self._show_card(self.current_card)
+
     def _build_search_index(self):
         """构建内存搜索索引：[(card_id, pref_row, blob, is_over)]。
         卡号 = 游戏已实装卡 + 超框专用美术 ID（后者常不在 CARD_Prop），
@@ -1872,6 +1883,8 @@ class RestoreTab(ttk.Frame):
                 pass
         self.refresh()
         self.app.refresh_status()
+        # 卡图浏览的「●已改」来自内存里的清单反查结果，不重建就会一直显示已改
+        self.app.card_tab.reload()
         msg = f"已还原 {ok} 个文件。"
         if linked:
             msg += f"\n其中同卡联动还原 {linked} 个。"
@@ -1904,6 +1917,7 @@ class RestoreTab(ttk.Frame):
             pass
         self.refresh()
         self.app.refresh_status()
+        self.app.card_tab.reload()
         msg = f"已还原 {restored} 个原版文件，删除 {deleted} 个新增文件。"
         if failed:
             msg += f"\n{len(failed)} 个失败：\n" + "\n".join(failed[:5])
